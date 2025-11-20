@@ -1,3 +1,13 @@
 .transparent {
   background-color: transparent;
 }
+
+/* Fix for window transparency issue */
+.background {
+  background-color: rgba(255, 255, 255, 1);
+}
+
+/* Default style for window without the background class */
+window {
+  background-color: rgba(255, 255, 255, 1);
+}

@@ -147,6 +147,10 @@ fn prepareContext(getProcAddress: anytype) !void {
     // Enable SRGB framebuffer for linear blending support.
     try gl.enable(gl.c.GL_FRAMEBUFFER_SRGB);
 
+    // Enable alpha blending by default to ensure content renders properly
+    try gl.enable(gl.c.GL_BLEND);
+    gl.glad.context.BlendFunc.?(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA);
+
     if (major < MIN_VERSION_MAJOR or
         (major == MIN_VERSION_MAJOR and minor < MIN_VERSION_MINOR))
     {
@@ -247,13 +251,23 @@ pub fn displayRealized(self: *const OpenGL) void {
 
         else => @compileError("only GTK should be calling displayRealized"),
     }
+
+    // Ensure blending is enabled specifically for GTK (redundant but safe)
+    gl.enable(gl.c.GL_BLEND) catch |err| {
+        log.warn("Error enabling blending in displayRealized, err={}", .{err});
+    };
+    gl.glad.context.BlendFunc.?(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA);
 }
 
 /// Actions taken before doing anything in `drawFrame`.
-///
-/// Right now there's nothing we need to do for OpenGL.
 pub fn drawFrameStart(self: *OpenGL) void {
     _ = self;
+
+    // Ensure blending is enabled for each frame
+    gl.enable(gl.c.GL_BLEND) catch |err| {
+        log.warn("Error enabling blending in drawFrameStart, err={}", .{err});
+    };
+    gl.glad.context.BlendFunc.?(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA);
 }
 
 /// Actions taken after `drawFrame` is done.
@@ -307,6 +321,10 @@ pub fn present(self: *OpenGL, target: Target) !void {
     defer gl.enable(gl.c.GL_FRAMEBUFFER_SRGB) catch |err| {
         log.err("Error re-enabling GL_FRAMEBUFFER_SRGB, err={}", .{err});
     };
+
+    // Force alpha blending to ensure terminal content appears properly
+    try gl.enable(gl.c.GL_BLEND);
+    gl.glad.context.BlendFunc.?(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA);
 
     // Bind the target for reading.
     const fbobind = try target.framebuffer.bind(.read);
@@ -431,7 +449,8 @@ pub fn initAtlasTexture(
             else => @panic("unsupported atlas format for OpenGL texture"),
         };
 
-    return try Texture.init(
+    // Create a texture with atlas data
+    var texture = try Texture.init(
         .{
             .format = format,
             .internal_format = internal_format,
@@ -443,8 +462,39 @@ pub fn initAtlasTexture(
         },
         atlas.size,
         atlas.size,
-        null,
+        atlas.data,
     );
+
+    // Ensure alpha channel is interpreted correctly for text rendering
+    gl.Texture.active(0) catch return texture;
+    const tbind = texture.texture.bind(texture.target) catch return texture;
+    defer tbind.unbind();
+
+    // Set swizzle mask to ensure red channel is properly interpreted as alpha for grayscale fonts
+    if (atlas.format == .grayscale) {
+        gl.glad.context.TexParameteri.?(
+            @intFromEnum(texture.target),
+            gl.c.GL_TEXTURE_SWIZZLE_R,
+            gl.c.GL_RED,
+        );
+        gl.glad.context.TexParameteri.?(
+            @intFromEnum(texture.target),
+            gl.c.GL_TEXTURE_SWIZZLE_G,
+            gl.c.GL_RED,
+        );
+        gl.glad.context.TexParameteri.?(
+            @intFromEnum(texture.target),
+            gl.c.GL_TEXTURE_SWIZZLE_B,
+            gl.c.GL_RED,
+        );
+        gl.glad.context.TexParameteri.?(
+            @intFromEnum(texture.target),
+            gl.c.GL_TEXTURE_SWIZZLE_A,
+            gl.c.GL_RED,
+        );
+    }
+
+    return texture;
 }
 
 /// Begin a frame.

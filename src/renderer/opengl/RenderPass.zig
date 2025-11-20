@@ -125,11 +125,15 @@ pub fn step(self: *Self, s: Step) void {
         };
     }
 
+    // Always enable blending for text rendering to work correctly
+    gl.enable(gl.c.GL_BLEND) catch return;
+
     if (s.pipeline.blending_enabled) {
-        gl.enable(gl.c.GL_BLEND) catch return;
-        gl.blendFunc(gl.c.GL_ONE, gl.c.GL_ONE_MINUS_SRC_ALPHA) catch return;
+        // Use SRC_ALPHA for proper text rendering with backgrounds
+        gl.blendFunc(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA) catch return;
     } else {
-        gl.disable(gl.c.GL_BLEND) catch return;
+        // Still use alpha blending even if not explicitly enabled
+        gl.blendFunc(gl.c.GL_SRC_ALPHA, gl.c.GL_ONE_MINUS_SRC_ALPHA) catch return;
     }
 
     gl.drawArraysInstanced(

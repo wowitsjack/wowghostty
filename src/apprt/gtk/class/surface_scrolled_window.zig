@@ -132,11 +132,9 @@ pub const SurfaceScrolledWindow = extern struct {
         _: *Self,
         config_: ?*Config,
     ) callconv(.c) gtk.PolicyType {
-        const config = if (config_) |c| c.get() else return .automatic;
-        return switch (config.scrollbar) {
-            .never => .never,
-            .system => .automatic,
-        };
+        // Force to .never to prevent ScrolledWindow kinetic scrolling
+        _ = config_;
+        return .never;
     }
 
     fn propSurface(
@@ -148,6 +146,20 @@ pub const SurfaceScrolledWindow = extern struct {
         const child: *gtk.Widget = self.as(Parent).getChild().?;
         const scrolled_window = gobject.ext.cast(gtk.ScrolledWindow, child).?;
         scrolled_window.setChild(if (priv.surface) |s| s.as(gtk.Widget) else null);
+
+        // Programmatically disable kinetic scrolling (force it off)
+        {
+            var value = gobject.ext.Value.newFrom(false);
+            defer value.unset();
+            gobject.Object.setProperty(
+                scrolled_window.as(gobject.Object),
+                "kinetic-scrolling",
+                &value,
+            );
+        }
+
+        // We'll handle scrollbar styling via CSS directly
+        // The scrollbar will automatically get standard GTK styling
 
         // Unbind old config binding if it exists
         if (priv.config_binding) |binding| {

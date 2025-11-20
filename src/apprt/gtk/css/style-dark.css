@@ -2,6 +2,16 @@
   background-color: transparent;
 }
 
+/* Fix for window transparency issue */
+.background {
+  background-color: rgba(36, 36, 36, 1);
+}
+
+/* Default style for window without the background class */
+window {
+  background-color: rgba(36, 36, 36, 1);
+}
+
 .window .split paned > separator {
   background-color: rgba(36, 36, 36, 1);
   background-clip: content-box;

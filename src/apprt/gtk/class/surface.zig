@@ -579,6 +579,10 @@ pub const Surface = extern struct {
         /// True when we have a precision scroll in progress
         precision_scroll: bool = false,
 
+        /// Last scroll timestamp to detect kinetic scrolling
+        last_scroll_time: i64 = 0,
+        kinetic_scrolling_active: bool = false,
+
         /// True when the child has exited.
         child_exited: bool = false,
 
@@ -2122,6 +2126,12 @@ pub const Surface = extern struct {
     }
 
     fn vadjValueChanged(adj: *gtk.Adjustment, self: *Self) callconv(.c) void {
+        const priv = self.private();
+
+        // Just disable all timing-based kinetic scroll detection for now
+        // This wasn't working anyway
+        priv.last_scroll_time = std.time.milliTimestamp();
+
         // This will trigger for every single pixel change in the adjustment,
         // but our core surface handles the noise from this so that identical
         // rows are cheap.
@@ -2347,12 +2357,6 @@ pub const Surface = extern struct {
         const alloc = Application.default().allocator();
 
         if (ext.gValueHolds(value, gdk.FileList.getGObjectType())) {
-            var stream: std.Io.Writer.Allocating = .init(alloc);
-            defer stream.deinit();
-
-            var shell_escape_writer: internal_os.ShellEscapeWriter = .init(&stream.writer);
-            const writer = &shell_escape_writer.writer;
-
             const list: ?*glib.SList = list: {
                 const unboxed = value.getBoxed() orelse return 0;
                 const fl: *gdk.FileList = @ptrCast(@alignCast(unboxed));
@@ -2360,6 +2364,9 @@ pub const Surface = extern struct {
             };
             defer if (list) |v| v.free();
 
+            // First pass: calculate total length needed
+            var total_len: usize = 0;
+            var count: usize = 0;
             {
                 var current: ?*glib.SList = list;
                 while (current) |item| : (current = item.f_next) {
@@ -2368,22 +2375,41 @@ pub const Surface = extern struct {
                     const slice = std.mem.span(path);
                     defer glib.free(path);
 
-                    writer.writeAll(slice) catch |err| {
-                        log.err("unable to write path to buffer: {}", .{err});
-                        continue;
-                    };
-                    writer.writeAll("\n") catch |err| {
-                        log.err("unable to write to buffer: {}", .{err});
-                        continue;
-                    };
+                    if (slice.len > 0) {
+                        total_len += slice.len + 1; // +1 for newline
+                        count += 1;
+                    }
                 }
             }
 
-            const string = stream.toOwnedSliceSentinel(0) catch |err| {
-                log.err("unable to convert to a slice: {}", .{err});
+            if (count == 0) return 0;
+
+            // Allocate buffer for all paths
+            const string = alloc.allocSentinel(u8, total_len, 0) catch |err| {
+                log.err("unable to allocate string: {}", .{err});
                 return 0;
             };
             defer alloc.free(string);
+
+            // Second pass: copy all paths
+            var pos: usize = 0;
+            {
+                var current: ?*glib.SList = list;
+                while (current) |item| : (current = item.f_next) {
+                    const file: *gio.File = @ptrCast(@alignCast(item.f_data orelse continue));
+                    const path = file.getPath() orelse continue;
+                    const slice = std.mem.span(path);
+                    defer glib.free(path);
+
+                    if (slice.len > 0) {
+                        @memcpy(string[pos..pos + slice.len], slice);
+                        pos += slice.len;
+                        string[pos] = '\n';
+                        pos += 1;
+                    }
+                }
+            }
+
             Clipboard.paste(self, string);
             return 1;
         }
@@ -2392,25 +2418,23 @@ pub const Surface = extern struct {
             const object = value.getObject() orelse return 0;
             const file = gobject.ext.cast(gio.File, object) orelse return 0;
             const path = file.getPath() orelse return 0;
-            var stream: std.Io.Writer.Allocating = .init(alloc);
-            defer stream.deinit();
+            const slice = std.mem.span(path);
+            defer glib.free(path);
 
-            var shell_escape_writer: internal_os.ShellEscapeWriter = .init(&stream.writer);
-            const writer = &shell_escape_writer.writer;
-            writer.writeAll(std.mem.span(path)) catch |err| {
-                log.err("unable to write path to buffer: {}", .{err});
-                return 0;
-            };
-            writer.writeAll("\n") catch |err| {
-                log.err("unable to write to buffer: {}", .{err});
-                return 0;
-            };
+            // Validate path is not empty
+            if (slice.len == 0) return 0;
 
-            const string = stream.toOwnedSliceSentinel(0) catch |err| {
-                log.err("unable to convert to a slice: {}", .{err});
+            // Create a copy with newline and null terminator
+            const string = alloc.allocSentinel(u8, slice.len + 1, 0) catch |err| {
+                log.err("unable to allocate string: {}", .{err});
                 return 0;
             };
             defer alloc.free(string);
+
+            @memcpy(string[0..slice.len], slice);
+            string[slice.len] = '\n';
+
+            Clipboard.paste(self, string);
             return 1;
         }
 
@@ -2672,9 +2696,11 @@ pub const Surface = extern struct {
 
     fn ecMouseScrollPrecisionEnd(
         _: *gtk.EventControllerScroll,
-        self: *Self,
+        _: *Self,
     ) callconv(.c) void {
-        self.private().precision_scroll = false;
+        // Don't reset precision_scroll here - kinetic scrolling continues
+        // after the user lifts their finger. We'll reset it when we get
+        // the isStop() event in ecMouseScroll.
     }
 
     fn ecMouseScroll(
@@ -2686,19 +2712,13 @@ pub const Surface = extern struct {
         const priv = self.private();
         const surface = priv.core_surface orelse return 0;
 
-        // Multiply precision scrolls by 10 to get a better response from
-        // touchpad scrolling
-        const multiplier: f64 = if (priv.precision_scroll) 10.0 else 1.0;
+        const multiplier: f64 = 1.0;
         const scroll_mods: input.ScrollMods = .{
-            .precision = priv.precision_scroll,
+            .precision = false,
         };
 
         const scaled = self.scaledCoordinates(x, y);
         surface.scrollCallback(
-            // We invert because we apply natural scrolling to the values.
-            // This behavior has existed for years without Linux users complaining
-            // but I suspect we'll have to make this configurable in the future
-            // or read a system setting.
             scaled.x * -1 * multiplier,
             scaled.y * -1 * multiplier,
             scroll_mods,
@@ -3353,62 +3373,14 @@ const Clipboard = struct {
             const clipboard = get(
                 priv.gl_area.as(gtk.Widget),
                 clipboard_type,
-            ) orelse return;
+            ) orelse {
+                log.warn("failed to get clipboard for type={}", .{clipboard_type});
+                return;
+            };
 
-            const alloc = Application.default().allocator();
-            if (alloc.alloc(*gdk.ContentProvider, contents.len)) |providers| {
-                // Note: we don't need to unref the individual providers
-                // because new_union takes ownership of them.
-                defer alloc.free(providers);
-
-                for (contents, 0..) |content, i| {
-                    const bytes = glib.Bytes.new(content.data.ptr, content.data.len);
-                    defer bytes.unref();
-                    if (std.mem.eql(u8, content.mime, "text/plain")) {
-                        // Add some extra MIME types (and X11 atoms) for
-                        // text/plain. This can be expanded on if certain
-                        // applications are expecting text in a particular type
-                        // or atom that is not currently here; UTF8_STRING
-                        // seems to be the most common one for modern X11, but
-                        // there are some older ones, e.g., XA_STRING or just
-                        // plain STRING. Kitty seems to get by with just
-                        // UTF8_STRING, but I'm also adding the explicit utf-8
-                        // MIME parameter for correctness; technically, for
-                        // MIME, when the charset is missing, the default
-                        // charset is ASCII.
-                        const text_provider_atoms = [_][:0]const u8{
-                            "text/plain",
-                            "text/plain;charset=utf-8",
-                            "UTF8_STRING",
-                        };
-                        // Following on the same logic as our outer union,
-                        // looks like we only need this memory during union
-                        // construction, so it's okay if this is just a
-                        // static-length array and goes out of scope when we're
-                        // done. Similarly, we don't unref these providers.
-                        var text_providers: [text_provider_atoms.len]*gdk.ContentProvider = undefined;
-                        for (text_provider_atoms, 0..) |atom, j| {
-                            const provider = gdk.ContentProvider.newForBytes(atom, bytes);
-                            text_providers[j] = provider;
-                        }
-                        const text_union = gdk.ContentProvider.newUnion(
-                            &text_providers,
-                            text_providers.len,
-                        );
-                        providers[i] = text_union;
-                    } else {
-                        const provider = gdk.ContentProvider.newForBytes(content.mime, bytes);
-                        providers[i] = provider;
-                    }
-                }
-
-                const all = gdk.ContentProvider.newUnion(providers.ptr, providers.len);
-                defer all.unref();
-                _ = clipboard.setContent(all);
-            } else |_| {
-                // If we fail to alloc, we can at least set the text content.
-                clipboard.setText(text);
-            }
+            log.info("setting clipboard text len={} type={}", .{text.len, clipboard_type});
+            clipboard.setText(text);
+            log.info("clipboard text set successfully", .{});
 
             Surface.signals.@"clipboard-write".impl.emit(
                 self,

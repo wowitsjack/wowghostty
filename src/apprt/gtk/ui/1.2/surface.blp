@@ -129,6 +129,20 @@ Overlay terminal_page {
     }
   }
 
+  [overlay]
+  // Custom scrollbar without kinetic scrolling
+  Gtk.Scrollbar custom_scrollbar {
+    orientation: vertical;
+    halign: end;
+    valign: fill;
+    visible: true;
+    adjustment: bind template.vadjustment;
+
+    styles [
+      "custom-scrollbar",
+    ]
+  }
+
   // Event controllers for interactivity
   EventControllerFocus {
     enter => $focus_enter();
@@ -147,9 +161,7 @@ Overlay terminal_page {
 
   EventControllerScroll {
     scroll => $scroll();
-    scroll-begin => $scroll_begin();
-    scroll-end => $scroll_end();
-    flags: both_axes;
+    flags: both_axes | discrete;
   }
 
   GestureClick {
